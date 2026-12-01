@@ -1,0 +1,481 @@
+---
+title: "Ecobank Togo - Customer Churn Analytics"
+output:
+  flexdashboard::flex_dashboard:
+    orientation: rows
+runtime: shiny_prerendered
+---
+
+```{r setup, context="setup", include=FALSE}
+library(flexdashboard)
+library(billboarder)
+library(tidyverse)
+library(tidyquant)
+library(corrr)
+library(scales)
+library(shiny)
+
+# ------------------------------------------------------------------
+# 0. CONFIGURATION : seul bloc à adapter
+# ------------------------------------------------------------------
+cfg <- list(
+  data_path   = "Data_In/data_merge.rds",        # saveRDS(data_merge, ...) cf. note ci-dessous
+  model_path  = "model/customer_churn.hdf5",     # modèle keras déjà entraîné (optionnel)
+  rdata_path  = "Data_In/customer_churn.RData",  # x_train_tbl, x_test_tbl, y_train_vec,
+                                                 # test_tbl_with_ids (avec colonne row_id),
+                                                 # estimates_keras_tbl (colonne class_prob)
+  facet_vars  = c("Customer_Type", "Region", "Environment", "Gender", "Age",
+                  "Creation_Year", "Total_Transactions", "Current_Balance",
+                  "Total_Invested", "Campaign", "Retention", "Credit_Default")
+)
+
+# ------------------------------------------------------------------
+# 1. DONNEES
+# data_merge (4 758 lignes) sauvegardé depuis ton script de préparation :
+#   saveRDS(data_merge, "Data_In/data_merge.rds")
+# ------------------------------------------------------------------
+churn_data_raw <- readRDS(cfg$data_path) %>%
+  select(-any_of(c("Target_Churn", "Target_Retention", "Target_Campaign",
+                   "Has_Credit_Default"))) %>%     # versions numériques discrétisées inutiles
+  mutate(across(where(is.factor), as.character),
+         across(where(is.character), ~ replace_na(.x, "NA")),
+         row_id = row_number())
+
+stopifnot("Churn" %in% names(churn_data_raw))
+
+facet_vars <- intersect(cfg$facet_vars, names(churn_data_raw))
+
+# ------------------------------------------------------------------
+# 2. MODELE (optionnel) : jauge de risque + LIME
+# ------------------------------------------------------------------
+model_ok <- file.exists(cfg$model_path) && file.exists(cfg$rdata_path)
+
+if (model_ok) {
+  reticulate::use_virtualenv("r-keras3b", required = TRUE)
+  library(keras3)
+  library(lime)
+  load(cfg$rdata_path)
+  model_keras <- keras3::load_model(cfg$model_path, compile = FALSE)
+
+  lime_model_type <- function(x, ...) "classification"
+  lime_predict_model <- function(x, newdata, type, ...) {
+    mat <- as.matrix(newdata); storage.mode(mat) <- "numeric"
+    pred <- as.numeric(predict(x, mat, verbose = 0))
+    data.frame(Yes = pred, No = 1 - pred)
+  }
+  for (cl in unique(c(class(model_keras)[1], class(model_keras)))) {
+    registerS3method("model_type", cl, lime_model_type, envir = asNamespace("lime"))
+    registerS3method("predict_model", cl, lime_predict_model, envir = asNamespace("lime"))
+  }
+  explainer <- lime::lime(x = x_train_tbl, model = model_keras, bin_continuous = FALSE)
+
+  predictions_tbl <- test_tbl_with_ids %>%
+    mutate(churn_prob = estimates_keras_tbl[["class_prob"]]) %>%
+    select(row_id, churn_prob)
+  customer_ids <- predictions_tbl$row_id
+} else {
+  predictions_tbl <- tibble(row_id = integer(), churn_prob = numeric())
+  customer_ids <- churn_data_raw$row_id
+}
+
+# variables affichées dans la fiche client
+customer_feature_vars <- setdiff(names(churn_data_raw), c("Churn", "row_id"))
+
+# palette churn
+bb_colors <- function(bb) {
+  bb %>% bb_colors_manual('Yes' = 'rgba(255, 0, 57, 0.7)', 'No' = 'rgba(63, 182, 24, 0.7)')
+}
+
+# taux de churn par modalité d'une variable
+churn_rate_tbl <- function(df, var) {
+  df %>%
+    count(across(all_of(var)), Churn) %>%
+    rename(grp = all_of(var)) %>%
+    mutate(grp = as.character(grp)) %>%
+    group_by(grp) %>%
+    mutate(pct = round(n / sum(n), 2)) %>%
+    ungroup()
+}
+```
+
+```{css}
+.value-box .value-output,
+.value-box .caption { font-size: 22px; }
+.sidebar { background-color: #f8f9fa; border-right: 1px solid #e3e6f0; }
+table.dataTable thead { display: none; }
+```
+
+
+Customer Scorecard {data-orientation=rows}
+=============================================================================
+
+Sidebar {.sidebar}
+-----------------------------------------------------------------------------
+
+#### Customer (row id)
+
+```{r}
+selectInput("customer_id", NULL, choices = customer_ids)
+```
+
+#### Churn Risk
+
+```{r}
+gaugeOutput("churn_risk", width = "220px", height = "130px")
+```
+
+```{r, context="server"}
+output$churn_risk <- renderGauge({
+  req(input$customer_id)
+  p <- predictions_tbl$churn_prob[predictions_tbl$row_id == input$customer_id]
+  gauge(
+    value = if (length(p) == 0) 0 else round(p * 100, 1),
+    min = 0, max = 100,
+    gaugeSectors(success = c(0, 33), warning = c(33, 66), danger = c(66, 100)),
+    symbol = "%"
+  )
+})
+```
+
+Strategies
+-----------------------------------------------------------------------------
+
+### Main Strategy
+
+```{r}
+valueBoxOutput("main")
+```
+
+```{r, context="server"}
+# Règles indicatives : à ajuster avec les équipes métier d'Ecobank
+current_customer <- reactive({
+  req(input$customer_id)
+  churn_data_raw %>% filter(row_id == input$customer_id)
+})
+
+current_risk <- reactive({
+  p <- predictions_tbl$churn_prob[predictions_tbl$row_id == input$customer_id]
+  if (length(p) == 0) NA_real_ else p
+})
+
+has_col <- function(df, col) col %in% names(df)
+
+output$main <- renderValueBox({
+  cu <- current_customer(); risk <- current_risk()
+  strategy <- if (isTRUE(risk > 0.66) && has_col(cu, "Retention") && cu$Retention == "No") {
+    "Priority retention call"
+  } else if (has_col(cu, "Campaign") && cu$Campaign == "No") {
+    "Include in next campaign"
+  } else if (isTRUE(risk > 0.33)) {
+    "Proactive follow-up"
+  } else {
+    "Retain and maintain"
+  }
+  valueBox("Main Strategy", caption = strategy, color = "info")
+})
+```
+
+### Commercial Strategy
+
+```{r}
+valueBoxOutput("commercial")
+```
+
+```{r, context="server"}
+output$commercial <- renderValueBox({
+  cu <- current_customer()
+  low_tx <- levels(factor(churn_data_raw$Total_Transactions))[1]
+  strategy <- if (has_col(cu, "Total_Transactions") && cu$Total_Transactions == low_tx) {
+    "Boost account activity (low transactions)"
+  } else if (has_col(cu, "Age") && cu$Age == "Jeune") {
+    "Offer youth package"
+  } else if (has_col(cu, "Customer_Type") && cu$Customer_Type == "Business") {
+    "Offer business services"
+  } else {
+    "Retain and maintain"
+  }
+  valueBox("Commercial Strategy", caption = strategy, color = "primary")
+})
+```
+
+### Financial Strategy
+
+```{r}
+valueBoxOutput("financial")
+```
+
+```{r, context="server"}
+output$financial <- renderValueBox({
+  cu <- current_customer()
+  strategy <- if (has_col(cu, "Credit_Default") && cu$Credit_Default == "Yes") {
+    "Review credit exposure"
+  } else {
+    "Retain and maintain"
+  }
+  valueBox("Financial Strategy", caption = strategy, color = "warning")
+})
+```
+
+Customer Analysis
+-----------------------------------------------------------------------------
+
+### Customer Details {data-width=33}
+
+```{r}
+DT::dataTableOutput("customer_info_tbl")
+```
+
+```{r, context="server"}
+output$customer_info_tbl <- DT::renderDataTable({
+  info <- current_customer() %>%
+    select(all_of(customer_feature_vars)) %>%
+    mutate(across(everything(), as.character)) %>%
+    pivot_longer(everything(), names_to = "metric", values_to = "value")
+  DT::datatable(info, rownames = NULL,
+                options = list(dom = "t", bSort = FALSE, paging = FALSE))
+})
+```
+
+### Contributions to Churn (LIME) {data-width=67}
+
+```{r}
+billboarderOutput("customer_explanation")
+```
+
+```{r, context="server"}
+output$customer_explanation <- renderBillboarder({
+  req(model_ok, input$customer_id)
+  idx <- which(test_tbl_with_ids$row_id == input$customer_id)
+  req(length(idx) == 1)
+
+  set.seed(42)
+  explanation <- lime::explain(
+    x_test_tbl[idx, ], explainer = explainer,
+    n_labels = 1, n_features = length(x_test_tbl), kernel_width = 0.5
+  )
+
+  plot_df <- explanation %>%
+    mutate(
+      type = ifelse(feature_weight > 0, "Supports", "Contradicts"),
+      churn_predictor = case_when(
+        (label == "Yes" & type == "Supports") | (label == "No" & type == "Contradicts") ~ "More likely to churn",
+        TRUE ~ "Less likely to churn")
+    ) %>%
+    arrange(-abs(feature_weight)) %>%
+    head(20)
+
+  billboarder() %>%
+    bb_barchart(data = plot_df,
+                mapping = bbaes(x = feature_desc, y = feature_weight, group = churn_predictor),
+                rotated = TRUE, stacked = TRUE) %>%
+    bb_colors_manual("Less likely to churn" = "rgba(63, 182, 24, 0.7)",
+                     "More likely to churn" = "rgba(255, 0, 57, 0.7)")
+})
+```
+
+
+Churn Facets {data-orientation=rows}
+============================================================================
+
+Sidebar {.sidebar}
+----------------------------------------------------------------------------
+
+```{r}
+selectInput("f_type", "Customer Type", c("All", sort(unique(churn_data_raw$Customer_Type))))
+selectInput("f_region", "Region", c("All", sort(unique(churn_data_raw$Region))))
+selectInput("f_env", "Environment", c("All", sort(unique(churn_data_raw$Environment))))
+selectInput("f_age", "Age", c("All", sort(unique(churn_data_raw$Age))))
+selectInput("f_campaign", "Campaign", c("All", sort(unique(churn_data_raw$Campaign))))
+selectInput("f_var", "Variable to analyse", facet_vars, selected = facet_vars[1])
+```
+
+```{r, context="server"}
+apply_filter <- function(df, col, value) {
+  if (col %in% names(df) && !is.null(value) && value != "All") {
+    df <- df[df[[col]] == value, ]
+  }
+  df
+}
+
+churn_analysis_data <- reactive({
+  churn_data_raw %>%
+    apply_filter("Customer_Type", input$f_type) %>%
+    apply_filter("Region", input$f_region) %>%
+    apply_filter("Environment", input$f_env) %>%
+    apply_filter("Age", input$f_age) %>%
+    apply_filter("Campaign", input$f_campaign)
+})
+```
+
+Row
+----------------------------------------------------------------------------
+
+### Customers by selected variable
+
+```{r}
+billboarderOutput("n_customers_var")
+```
+
+```{r, context="server"}
+output$n_customers_var <- renderBillboarder({
+  req(input$f_var)
+  plot_df <- churn_analysis_data() %>%
+    count(across(all_of(input$f_var)), Churn) %>%
+    rename(grp = all_of(input$f_var)) %>%
+    mutate(grp = as.character(grp))
+
+  billboarder() %>%
+    bb_barchart(data = plot_df, mapping = bbaes(x = grp, y = n, group = Churn),
+                stacked = TRUE, rotated = TRUE) %>%
+    bb_y_axis(label = list(text = "Customer Count", position = "outer-top")) %>%
+    bb_colors()
+})
+```
+
+### Churn rate by selected variable
+
+```{r}
+billboarderOutput("churn_rate_var")
+```
+
+```{r, context="server"}
+output$churn_rate_var <- renderBillboarder({
+  req(input$f_var)
+  df <- churn_analysis_data()
+  plot_df <- churn_rate_tbl(df, input$f_var)
+
+  billboarder() %>%
+    bb_barchart(data = plot_df, mapping = bbaes(x = grp, y = pct, group = Churn),
+                stacked = TRUE, rotated = TRUE) %>%
+    bb_y_grid(lines = list(list(value = mean(df$Churn == "Yes"), text = "Average Churn Rate"))) %>%
+    bb_y_axis(label = list(text = "Percentage, Customers", position = "outer-top")) %>%
+    bb_colors()
+})
+```
+
+Row
+----------------------------------------------------------------------------
+
+### Overall churn
+
+```{r}
+billboarderOutput("pct_customers")
+```
+
+```{r, context="server"}
+output$pct_customers <- renderBillboarder({
+  plot_df <- churn_analysis_data() %>%
+    count(Churn) %>%
+    mutate(pct = round(n / sum(n), 2), x = "Churn") %>%
+    select(-n) %>%
+    pivot_wider(names_from = Churn, values_from = pct)
+
+  billboarder() %>%
+    bb_barchart(data = plot_df, stacked = TRUE, rotated = TRUE) %>%
+    bb_y_axis(label = list(text = "Percentage, Customers", position = "outer-top")) %>%
+    bb_colors()
+})
+```
+
+### Churn rate by region
+
+```{r}
+billboarderOutput("churn_rate_region")
+```
+
+```{r, context="server"}
+output$churn_rate_region <- renderBillboarder({
+  req("Region" %in% names(churn_data_raw))
+  df <- churn_analysis_data()
+  plot_df <- churn_rate_tbl(df, "Region")
+
+  billboarder() %>%
+    bb_barchart(data = plot_df, mapping = bbaes(x = grp, y = pct, group = Churn),
+                stacked = TRUE, rotated = TRUE) %>%
+    bb_y_grid(lines = list(list(value = mean(df$Churn == "Yes"), text = "Average Churn Rate"))) %>%
+    bb_y_axis(label = list(text = "Percentage, Customers", position = "outer-top")) %>%
+    bb_colors()
+})
+```
+
+Row
+----------------------------------------------------------------------------
+
+### Churn rate by current balance
+
+```{r}
+billboarderOutput("churn_rate_balance")
+```
+
+```{r, context="server"}
+output$churn_rate_balance <- renderBillboarder({
+  req("Current_Balance" %in% names(churn_data_raw))
+  df <- churn_analysis_data()
+  # tranches triées par borne inférieure (les labels sont du type "[1.9e+05,3.76e+05)")
+  plot_df <- churn_rate_tbl(df, "Current_Balance") %>%
+    mutate(lower = suppressWarnings(as.numeric(str_match(grp, "^[\\[(]([^,]+),")[, 2]))) %>%
+    arrange(lower) %>%
+    select(-lower)
+
+  billboarder() %>%
+    bb_barchart(data = plot_df, mapping = bbaes(x = grp, y = pct, group = Churn),
+                stacked = TRUE, rotated = TRUE) %>%
+    bb_y_grid(lines = list(list(value = mean(df$Churn == "Yes"), text = "Average Churn Rate"))) %>%
+    bb_y_axis(label = list(text = "Percentage, Customers", position = "outer-top")) %>%
+    bb_colors()
+})
+```
+
+
+Correlation Analysis
+=============================================================================
+
+```{r}
+plotOutput("corr_analysis")
+```
+
+```{r, context="server"}
+output$corr_analysis <- renderPlot({
+  withProgress(message = "Generating correlations plot", value = 0.6, {
+
+    if (model_ok) {
+      # variables encodées (recipe) : même logique que la v0
+      corr_input <- x_train_tbl %>%
+        mutate(Churn = as.numeric(as.character(y_train_vec)))
+    } else {
+      # sans modèle : variables catégorielles encodées en indicatrices
+      corr_input <- churn_data_raw %>%
+        select(-any_of(c("row_id", "City"))) %>%   # City : trop de modalités
+        mutate(Churn = as.numeric(Churn == "Yes")) %>%
+        mutate(across(where(is.character), as.factor)) %>%
+        (\(d) model.matrix(~ . - 1, data = d))() %>%
+        as_tibble() %>%
+        select(-any_of(c("ChurnNo")))
+      names(corr_input) <- make.names(names(corr_input))
+    }
+
+    corrr_analysis <- corr_input %>%
+      correlate() %>%
+      focus(Churn) %>%
+      rename(feature = any_of(c("term", "rowname"))) %>%
+      arrange(abs(Churn)) %>%
+      mutate(feature = as_factor(feature))
+
+    corrr_analysis %>%
+      ggplot(aes(x = Churn, y = fct_reorder(feature, desc(Churn)))) +
+      geom_point() +
+      geom_segment(aes(xend = 0, yend = feature), color = palette_light()[[2]],
+                   data = corrr_analysis %>% filter(Churn > 0)) +
+      geom_point(color = palette_light()[[2]], data = corrr_analysis %>% filter(Churn > 0)) +
+      geom_segment(aes(xend = 0, yend = feature), color = palette_light()[[1]],
+                   data = corrr_analysis %>% filter(Churn < 0)) +
+      geom_point(color = palette_light()[[1]], data = corrr_analysis %>% filter(Churn < 0)) +
+      geom_vline(xintercept = c(-0.25, 0, 0.25), color = palette_light()[[5]],
+                 linewidth = 1, linetype = 2) +
+      theme_tq() +
+      labs(title = "Churn Correlation Analysis",
+           subtitle = "Positive (contribute to churn), Negative (prevent churn)",
+           y = "Feature")
+  })
+})
+```
